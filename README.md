@@ -1,6 +1,8 @@
-# UGIA Studio
+# UG.IA Studio
 
-Local agentic and multimodal AI workstation for Windows. This repository tree is a standalone MVP extracted from Nemotron Portable. The legacy portable application is not included.
+Local agentic and multimodal AI workstation for Windows. This repository is the standalone UG.IA Studio application; the former Nemotron Portable branding is retired.
+
+The product includes a local web backend, the native Tauri desktop frontend, automatic Magnitude/llama routing, a bounded project agent, MCP/OpenSky integration and the Orchestrator endpoint used by Codex or another AI.
 
 ## Quick start
 
@@ -10,11 +12,15 @@ Local agentic and multimodal AI workstation for Windows. This repository tree is
    llama-server.exe -m "D:\models\modelo.gguf" --host 127.0.0.1 --port 8080 -c 8192 -ngl 10 --alias local-model
    ```
 3. Double-click `INICIAR-UGIA-STUDIO-WINDOWS.cmd` and open http://127.0.0.1:8765.
-4. Put text files into `data/projects/` or set `NEMOTRON_PROJECTS` before launch.
+4. Put text files into `data/projects/` or set `NEMOTRON_PROJECTS` before launch. The legacy variable name remains supported for compatibility.
 
 Target: Lenovo Windows, 64 GB RAM / 8 GB VRAM. Reserve up to 200 GB SSD for future full installation. Qwen4-35B-A3B UD-Q4_K_M is the default model, pending hardware validation, not bundled.
 
 ## Current MVP
+
+### Orquestador local
+
+Use `http://127.0.0.1:8765/api/orchestrator?project=<id>` to discover the selected workspace, model provider, agent endpoints, MCP configuration and authorization rules. The native Studio ficha also shows a live event console and provides **Copiar instrucciones** for Codex. Connection history is available at `/api/orchestrator/connections`.
 
 - Local web chat, SQLite conversation history, Chat/Code/Work prompt modes and optional project text reading.
 - Loopback-only backend, no external inference APIs or runtime telemetry in this code.
