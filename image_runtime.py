@@ -15,6 +15,10 @@ import time
 import uuid
 import urllib.error
 import urllib.request
+try:
+    import provider_router
+except ImportError:
+    provider_router = None
 from datetime import datetime
 from pathlib import Path
 
@@ -913,6 +917,13 @@ def switch_mode(mode):
             return _write_state("image", image_pid=pid, url=f"http://127.0.0.1:{IMAGE_PORT}", **_limits())
         if current == "image" or _healthy("image"):
             _stop_image(manifest)
+        # Magnitude owns the chat inference process when it is available.
+        # Do not start the legacy Poly/llama runtime in that case: the UI
+        # would report a misleading HTTP 409 even though Chat is usable.
+        if provider_router is not None and os.environ.get("UGIA_MAGNITUDE_AUTO", "1").lower() not in ("0", "false", "no"):
+            return _write_state("chat", engine_pid=None,
+                                provider="magnitude", model=provider_router.MAGNITUDE_MODEL,
+                                memory_released=False)
         if not _healthy("chat"):
             pid = _launch_poly(manifest)
         else:

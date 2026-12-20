@@ -8,12 +8,12 @@ fn allowed(path: &str, method: &str) -> bool {
         "GET" => matches!(path,
             "/api/status" | "/api/performance" | "/api/models/catalog" |
             "/api/workspaces" | "/api/workspaces/recents" | "/api/agent/projects" |
-            "/api/runtime/status" | "/api/chats" | "/api/projects" | "/api/image/latest" | "/api/image/queue"
+            "/api/runtime/status" | "/api/chats" | "/api/projects" | "/api/image/latest" | "/api/image/queue" | "/api/orchestrator" | "/api/orchestrator/connections"
         ) || path.starts_with("/api/chats/") || path.starts_with("/api/image/jobs/"),
         "POST" => matches!(path,
             "/api/runtime/mode" | "/api/chats" | "/api/message" | "/api/delete-chat" | "/api/rename-chat" | "/api/agent/start" |
             "/api/agent/step" | "/api/agent/status" | "/api/agent/decide" |
-            "/api/agent/cancel" | "/api/studio-chat/start" | "/api/codex-agent/status" | "/api/codex-agent/approve" | "/api/codex-agent/cancel" | "/api/image/generate" | "/api/image/edit" | "/api/image/analyze-edit" | "/api/runtime/force-close" | "/api/workspaces/pick"
+            "/api/agent/cancel" | "/api/agent/create-project" | "/api/agent/rename-project" | "/api/agent/delete-project" | "/api/studio-chat/start" | "/api/codex-agent/status" | "/api/codex-agent/approve" | "/api/codex-agent/cancel" | "/api/image/generate" | "/api/image/edit" | "/api/image/analyze-edit" | "/api/runtime/force-close" | "/api/editor/close" | "/api/workspaces/pick"
         ),
         _ => false,
     }

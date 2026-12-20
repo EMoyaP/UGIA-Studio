@@ -4,6 +4,7 @@ $homeRoot = [IO.Path]::GetFullPath((Join-Path $app '..'))
 $data = Join-Path $homeRoot 'Data'
 $logs = Join-Path $data 'logs'
 $temp = Join-Path $data 'temp'
+$cargoHome = Join-Path $data 'cargo-cache'
 $projects = Join-Path $homeRoot 'workspaces'
 $launchData = Join-Path $data 'PolyStrata\studio-test'
 $studioPy = Join-Path $app 'runtime\python\python.exe'
@@ -14,7 +15,7 @@ $manifest = Join-Path $launchData 'studio-processes.json'
 foreach ($f in @($studioPy,$studio,$model)) {
     if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Falta un componente de UG.IA Studio: $f" }
 }
-New-Item -ItemType Directory -Force -Path $logs,$temp,$projects,$launchData | Out-Null
+New-Item -ItemType Directory -Force -Path $logs,$temp,$projects,$launchData,$cargoHome | Out-Null
 $env:PYTHONUTF8='1'
 $env:NEMOTRON_MODEL='qwen4-35b-a3b-uncensored-q4_k_m'
 $env:NEMOTRON_LLM_PORT='8088'

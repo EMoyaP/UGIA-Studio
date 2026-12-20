@@ -9,15 +9,17 @@ import secrets
 import subprocess
 import threading
 import time
+from vscode_lifecycle import VSCodeLifecycle
 
 MAX_LINE = 1024 * 1024
 MAX_EVENTS = 2000
 MAX_OUTPUT = 200_000
 MODEL = "qwen4-35b-a3b-uncensored-q4_k_m"
 PROVIDER = "ugia_polystrata"
+PROVIDER_BASE_URL = os.environ.get("UGIA_AGENT_BASE_URL", "http://127.0.0.1:10100/inference/v1")
 
 class CodexRun:
-    def __init__(self, exe: Path, home: Path, workspace: Path, objective: str, expected_hash: str, resume_id=None, on_thread=None, on_finish=None):
+    def __init__(self, exe: Path, home: Path, workspace: Path, objective: str, expected_hash: str, resume_id=None, on_thread=None, on_finish=None, editor=None):
         self.id = secrets.token_urlsafe(24)
         self.exe, self.home, self.workspace = exe.resolve(), home.resolve(), workspace.resolve()
         self.objective = objective.strip()
@@ -26,6 +28,7 @@ class CodexRun:
         self.state = "starting"
         self.thread_id = None
         self.resume_id, self.on_thread, self.on_finish = resume_id, on_thread, on_finish
+        self.editor = editor
         self.tokens = None
         self.completed_at = None
         self.finalizing = True
@@ -193,7 +196,16 @@ class CodexRun:
         method = msg.get("method", "")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         if method == "error":
-            self._record("error", params.get("message", "Codex reported an error."))
+            detail = params.get("message", "Codex reported an error.")
+            error = {key: value for key, value in params.items() if key in ("message", "willRetry", "threadId", "turnId")}
+            self._record("error", error or detail)
+            # Surface terminal server errors immediately instead of leaving the UI
+            # in its generic "working" state until the turn timeout.
+            if params.get("willRetry") is not True:
+                with self.lock:
+                    if self.state in ("starting", "running"):
+                        self.error = str(detail)[:400]
+                        self.state = "failed"
             return
         if method == "item/agentMessage/delta":
             delta = params.get("delta")
@@ -216,12 +228,19 @@ class CodexRun:
                 if isinstance(changes, list):
                     summary["changes"] = [{"path":c.get("path"),"kind":c.get("kind"),"diff":str(c.get("diff",""))[:8000]}
                                           for c in changes[:30] if isinstance(c,dict)]
+                    if self.editor:
+                        try: self.editor.record_changes(changes)
+                        except Exception: pass
             self._record(method, summary)
         elif method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"),dict) else {}
+            status = turn.get("status")
+            failure = turn.get("error") or turn.get("lastError")
             with self.lock:
-                self.result = {"status": turn.get("status"), "id": turn.get("id")}
-                self.state = "finished" if turn.get("status") == "completed" else "failed"
+                self.result = {"status": status, "id": turn.get("id"), "error": failure}
+                self.state = "finished" if status == "completed" else "failed"
+                if status != "completed" and not self.error:
+                    self.error = str(failure or f"Codex turn ended with status {status or 'unknown'}.")[:400]
             self._record("turn_completed", self.result)
         elif method == "thread/tokenUsage/updated":
             if not self.turn_id or params.get("turnId") != self.turn_id:
@@ -260,6 +279,10 @@ class CodexRun:
                 if key.upper() in ("OPENAI_API_KEY","OPENAI_BASE_URL","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","CODEX_API_KEY"):
                     env.pop(key, None)
             env["CODEX_HOME"] = str(self.home)
+            runtime_root = self.home.resolve().parent.parent
+            env["RUSTUP_HOME"] = str(runtime_root / "rustup")
+            env["CARGO_HOME"] = str(self.home.resolve().parent / "cargo-cache")
+            env["PATH"] = str(runtime_root / "cargo" / "bin") + os.pathsep + env.get("PATH", "")
             env["UGIA_LOCAL_API_KEY"] = "local-polystrata-only"
             env["NO_PROXY"] = "127.0.0.1,localhost"
             env["no_proxy"] = env["NO_PROXY"]
@@ -281,12 +304,19 @@ class CodexRun:
             conf = self._rpc(2, "config/read", {"cwd":str(self.workspace),"includeLayers":False}, timeout=30).get("config",{})
             provider = (conf.get("model_providers") or {}).get(PROVIDER,{})
             if (conf.get("model") != MODEL or conf.get("model_provider") != PROVIDER or
-                provider.get("base_url") != "http://127.0.0.1:8088/v1" or provider.get("wire_api") != "responses" or
+                provider.get("base_url") != PROVIDER_BASE_URL or provider.get("wire_api") != "responses" or
                 conf.get("web_search") != "disabled" or conf.get("analytics",{}).get("enabled") is not False):
                 raise RuntimeError("Codex effective provider or offline policy did not match Studio configuration.")
             thread_params = {"model":MODEL,"modelProvider":PROVIDER,"cwd":str(self.workspace),
                 "approvalPolicy":"never","sandbox":"workspace-write","runtimeWorkspaceRoots":[str(self.workspace)],"ephemeral":False,
-                "baseInstructions":"Use only the selected local workspace and the configured local model. Build the actual requested software and verify it locally where tools permit. No external services. Stay within workspace-write; Run normal commands automatically inside the workspace sandbox. Stop and surface any request that would require system-level access, network access, or writes outside this workspace. Keep reasoning concise and task-focused; inspect the workspace and start useful work early. Keep each tool-call argument and command string under 6000 characters; write larger files in bounded sequential chunks and verify the assembled result. Do not dump source code in chat."}
+                "baseInstructions":("Use only the selected local workspace and configured local model. Build the requested software; do not stop at a plan or code pasted into chat. All AI inference stays on local Qwen; never call hosted AI services. Stay within the scoped workspace-write roots. Run ordinary project commands and relevant dependency/official-extension downloads automatically. Stop only for system/OS access, credentials, or writes outside those roots. "
+                    "Start with a bounded survey: read project instructions and inspect only the relevant files, using at most three short discovery commands or 45 seconds. Then begin implementation. Do not repeat environment/toolchain probing after a concrete blocker is confirmed. "
+                    "For story work, read structured files selectively: load only the assigned story, its dependencies, and explicitly required canon fields. Never print an entire backlog, transcript, generated file, target directory, toolchain, or cache into model context. Do not create scratch or temporary files; write only to files assigned by the active story unless that story explicitly requires another deliverable. "
+                    "If a dependency or tool is missing, verify that once, then keep building source and report the exact build limitation. Never retry a failed install/download with the same method. If a child CLI fails because its inherited stdout/stderr pipe is denied, make one sandbox-preserving retry with stdin redirected from NUL and stdout/stderr redirected to a bounded log file inside the workspace; read only the relevant log lines. Do not change sandbox settings or bypass isolation. "
+                    "Keep every tool-call argument and command under 6000 characters. For large files, make small sequential edits of at most 2500 characters each, with quoting-safe commands; after each edit verify only the affected file or focused output. Do not dump source code or large command output in chat. "
+                    "Use the selected workspace as the project root unless existing project structure clearly specifies otherwise; avoid accidental nested project folders. Preserve existing user files and data. "
+                    "For software tasks, Studio opens VS Code on the exact selected workspace with its isolated D: profile before this agent starts; do not open duplicate windows. The local UG.IA extension marks files changed during the agent run in green and opens changed files for review. Work only in the selected workspace and the isolated VSCodeProfile data/extensions roots on D:. Relevant project dependencies and extensions may be downloaded automatically from the official Visual Studio Marketplace after verifying the exact ID and verified publisher; record installations and never use untrusted VSIX files or request administrator access. Network is permitted only for project dependencies and official extensions by instruction; every AI inference remains on the configured local Qwen endpoint, never hosted AI APIs. "
+                    "Run the task's relevant local checks, record exact pass/fail evidence, and report untested behavior as untested. Track elapsed time and token throughput from runtime metrics when available; distinguish measured values from estimates. Keep reasoning concise and task-focused; do not dump source code in chat.")}
             if self.resume_id:
                 thread_params.pop("ephemeral")
                 thread_params["threadId"] = self.resume_id
@@ -304,9 +334,19 @@ class CodexRun:
             self.thread_id = thread["id"]
             if self.on_thread:
                 self.on_thread(self.thread_id)
-            self._record("thread_started", {"thread_id":self.thread_id,"model":MODEL,"workspace":str(self.workspace),"network":False})
+            self._record("thread_started", {"thread_id":self.thread_id,"model":MODEL,"workspace":str(self.workspace),"thread_network":False,"turn_network":True})
             with self.lock: self.state = "running"
-            started = self._rpc(4, "turn/start", {"threadId":self.thread_id,"effort":"low","input":[{"type":"text","text":self.objective,"textElements":[]}]}, timeout=120)
+            vscode_profile = Path(__file__).resolve().parent.parent / "VSCodeProfile"
+            cargo_cache = self.home.resolve().parent / "cargo-cache"
+            allowed_roots = [str(self.workspace), str(vscode_profile / "data"),
+                             str(vscode_profile / "extensions"), str(cargo_cache)]
+            started = self._rpc(4, "turn/start", {
+                "threadId":self.thread_id, "effort":"low",
+                "approvalPolicy":"never",
+                "sandboxPolicy":{"type":"workspaceWrite","writableRoots":allowed_roots,
+                    "networkAccess":True,"excludeTmpdirEnvVar":True,"excludeSlashTmp":True},
+                "input":[{"type":"text","text":self.objective,"textElements":[]}]
+            }, timeout=120)
             turn = started.get("turn") if isinstance(started.get("turn"),dict) else {}
             self.turn_id = turn.get("id")
             deadline = time.monotonic() + 1800
@@ -342,6 +382,8 @@ class CodexRun:
                 if self.state == "cancelling":
                     self.state = "cancelled"
             try:
+                if self.editor:
+                    self.editor.finish_agent()
                 if self.on_finish:
                     self.on_finish(self.view())
             except Exception:
@@ -357,13 +399,16 @@ class CodexAgents:
         self.exe, self.home, self.expected_hash = Path(exe), Path(home), expected_hash
         self.runs = {}
         self.lock = threading.RLock()
+        self.editor = VSCodeLifecycle(self.home.resolve().parent.parent)
     def start(self, workspace, objective, resume_id=None, on_thread=None, on_finish=None):
         if not isinstance(objective,str) or not objective.strip() or len(objective)>12000:
             raise ValueError("Describe an objective within 12,000 characters.")
         with self.lock:
             active=[r for r in self.runs.values() if r.view()["finalizing"]]
             if active: raise ValueError("There is already an active Codex Studio run.")
-            run=CodexRun(self.exe,self.home,Path(workspace),objective,self.expected_hash,resume_id,on_thread,on_finish)
+            editor_info=self.editor.open_for_agent(Path(workspace))
+            run=CodexRun(self.exe,self.home,Path(workspace),objective,self.expected_hash,resume_id,on_thread,on_finish,self.editor)
+            run._record("vscode_workspace_opened", editor_info)
             self.runs[run.id]=run
             if len(self.runs)>8:
                 for key in list(self.runs):
@@ -371,6 +416,15 @@ class CodexAgents:
                         del self.runs[key]
                         if len(self.runs)<=8:break
             return run.view()
+    def close_editor(self):
+        with self.lock:
+            active=[run for run in self.runs.values() if run.view()["finalizing"]]
+        for run in active:
+            run.cancel()
+        deadline=time.monotonic()+12
+        while time.monotonic()<deadline and any(run.view()["finalizing"] for run in active):
+            time.sleep(0.1)
+        return self.editor.close()
     def get(self, ident):
         with self.lock: run=self.runs.get(ident)
         if not run: raise ValueError("Unknown Codex Studio run.")

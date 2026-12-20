@@ -9,7 +9,7 @@ from memory_engine import MemoryEngine
 from performance_engine import Performance
 from adaptive_engine import hardware_report
 import calibration_engine as calibration
-from agent_runtime import Agents, project_list, create_project, read_file, list_files
+from agent_runtime import Agents, project_list, create_project, rename_project, delete_project, read_file, list_files
 from codex_studio_agent import CodexAgents
 import web_knowledge as web
 import build_engine as build
@@ -34,6 +34,7 @@ from learning_engine import Learning
 from agent_runtime import FINAL, select_project
 import execution_engine as execution
 import image_runtime
+import provider_router
 import planner_engine
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,6 +53,7 @@ ROOT=Path(os.environ.get('NEMOTRON_PROJECTS', DATA/'projects')).resolve()
 CHAT_DB=Path(os.environ.get('UGIA_CHAT_DATABASE',ROOT/'.studio'/'conversations.sqlite3')).resolve()
 LEGACY_CHAT_DB=DATA/'nemotron.sqlite3'
 WORKSPACES=Workspaces(ROOT,DATA,BASE)
+ORCHESTRATOR_CONNECTIONS=[]
 MANUAL_TERMINALS=ManualTerminals(BASE/'installer'/'confirm-terminal.ps1')
 PLANS=Plans()
 MCP=Approvals()
@@ -109,6 +111,13 @@ def db():
         conn.close()
 
 def local_api(path, payload=None, port=None, *, timeout=600, max_bytes=None):
+    if payload is not None and path == '/v1/chat/completions':
+        try:
+            routed=provider_router.try_magnitude(path,payload,timeout,API_KEY)
+            if routed is not None:return routed
+        except (OSError,urllib.error.URLError,TimeoutError,ValueError,KeyError):
+            # Magnitude is an optimization, never a hard dependency.
+            pass
     req=urllib.request.Request(f'http://127.0.0.1:{port or LLM_PORT}{path}', data=None if payload is None else json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
     if API_KEY: req.add_header('Authorization','Bearer '+API_KEY)
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -121,6 +130,18 @@ def local_api(path, payload=None, port=None, *, timeout=600, max_bytes=None):
         return json.loads(raw)
 
 def current_model_catalog():
+    # Agent preflight must use the same automatic provider selection as chat.
+    # Magnitude exposes an OpenAI-compatible catalog but is not mounted on the
+    # llama.cpp port, so checking only /v1/models made the frontend reject a
+    # healthy Magnitude agent with HTTP 400.
+    magnitude = provider_router.status()
+    if magnitude.get('available'):
+        return {
+            'available': True,
+            'provider': 'magnitude',
+            'models': magnitude.get('models', []),
+            'model': provider_router.MAGNITUDE_MODEL,
+        }
     return inspect_catalog(lambda:local_api('/v1/models',timeout=5,max_bytes=MAX_CATALOG_BYTES),MODEL)
 
 def text_budget(messages,slot_context,requested,api,port):
@@ -133,6 +154,106 @@ def text_budget(messages,slot_context,requested,api,port):
     available=slot_context-len(tokens)-256
     if available<256:raise ValueError('Not enough context for an agent action; reduce project instructions or restart with a larger context.')
     return min(requested,available)
+
+def planner_workspace_context(workspace):
+    """Give Qwen only the active web-game sources; never walk build/temp trees."""
+    workspace=Path(workspace).resolve()
+    game=workspace/'el-ultimo-pase'
+    root=game if game.is_dir() else workspace
+    candidates=[]
+    for base, names in ((workspace,('Cargo.toml','README.md')),(root,('README.md','index.html','style.css','game.js','package.json'))):
+        for name in names:
+            path=base/name
+            try:
+                if path.is_file() and path.resolve().is_relative_to(workspace) and path.stat().st_size<=80000:
+                    candidates.append(path)
+            except OSError:
+                continue
+    chunks=[]
+    remaining=7000
+    for path in candidates:
+        if remaining<=0:break
+        try:
+            content=path.read_text(encoding='utf-8',errors='replace')
+        except OSError:
+            continue
+        content=content[:min(3500,remaining)]
+        chunks.append(f"--- {path.relative_to(workspace).as_posix()} ---\n{content}")
+        remaining-=len(content)
+    return '\n\n'.join(chunks)
+
+def persist_user_story_backlog(workspace,plan):
+    workspace=Path(workspace).resolve()
+    project=workspace/'el-ultimo-pase'
+    if not project.is_dir():project=workspace
+    target=(project/'docs'/'backlog'/'zoccer-user-stories.json').resolve()
+    if not target.is_relative_to(workspace):
+        raise ValueError('La ruta del backlog queda fuera del workspace seleccionado.')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    if target.exists():
+        target=target.with_name('zoccer-user-stories-'+time.strftime('%Y%m%d-%H%M%S')+'.json')
+    stories=[]
+    for index,item in enumerate(plan['stories']):
+        stories.append(dict(item,status='programming' if index==0 else 'pending',implementation_result=None,verification_result={'status':'pending'},history=[{'status':'programming' if index==0 else 'pending','at':time.strftime('%Y-%m-%dT%H:%M:%S%z')}],conversation_id=None))
+    document={'schema_version':1,'project':'Zoccer','language':'es','planning_model':plan['metrics']['model'],
+              'created_at':time.strftime('%Y-%m-%dT%H:%M:%S%z'),'summary':plan['summary'],'script':plan['script'],
+              'storyboard':plan['storyboard'],'stories':stories,'integration':plan['integration'],
+              'checks':plan['checks'],'blocking_question':plan['blocking_question'],'workflow':['pending','programming','implemented_review_pending','done'], 'done_requires_file_change_and_successful_verification':True}
+    temporary=target.with_suffix('.json.tmp')
+    temporary.write_text(json.dumps(document,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+    temporary.replace(target)
+    return target
+
+def create_backlog_conversations(plan,scope,current_chat):
+    with db() as c:
+        for index,item in enumerate(plan['stories']):
+            if index==0:
+                cid=current_chat
+                chat_store.rename_chat(c,scope,cid,f"{item['id']} · {item['title']}")
+            else:
+                cid=str(uuid.uuid4())
+                c.execute('INSERT INTO chats(id,title,workspace) VALUES(?,?,?)',(cid,f"{item['id']} · {item['title']}",scope))
+            item['conversation_id']=cid
+            if index>0:
+                story_json=json.dumps({key:item.get(key) for key in ('id','title','user_story','acceptance_criteria','file','dependencies','verification')},ensure_ascii=False,indent=2)
+                c.execute('INSERT INTO messages(chat,role,content) VALUES(?,?,?)',(cid,'assistant','Historia pendiente. Sigue el ciclo: leer → programar solo el archivo asignado → marcar implementada/revisión pendiente → inspeccionar diff y ejecutar verificación → marcar hecha solo con evidencia.\n\n'+story_json))
+        integration_id=str(uuid.uuid4())
+        c.execute('INSERT INTO chats(id,title,workspace) VALUES(?,?,?)',(integration_id,'Zoccer · Integración y compilación',scope))
+    plan['integration_conversation_id']=integration_id
+
+def update_backlog_story(backlog_path,story_id,run,expected_file):
+    try:
+        path=Path(backlog_path).resolve()
+        document=json.loads(path.read_text(encoding='utf-8'))
+        story=next(item for item in document['stories'] if item['id']==story_id)
+        changed=[]; passed_commands=[]
+        for event in run.get('events',[]):
+            value=event.get('value')
+            if event.get('kind')=='item/completed' and isinstance(value,dict):
+                if value.get('type')=='fileChange':
+                    changed.extend(change.get('path') for change in value.get('changes',[]) if isinstance(change,dict) and change.get('path'))
+                elif value.get('type')=='commandExecution' and value.get('status')=='completed' and value.get('exitCode')==0:
+                    passed_commands.append({'command':value.get('command'),'exit_code':0})
+        changed=list(dict.fromkeys(changed))
+        final=(run.get('output') or '').upper()
+        exact_change=bool(changed) and all(str(p).replace('\\','/').endswith(expected_file.replace('\\','/')) for p in changed)
+        if run.get('state')!='finished': status='blocked'
+        elif exact_change and passed_commands and 'STORY_RESULT: DONE' in final: status='done'
+        elif exact_change: status='implemented_review_pending'
+        else: status='review_pending'
+        story['status']=status
+        story['implementation_result']={'state':run.get('state'),'files_changed':changed,'error':run.get('error') or (run.get('result') or {}).get('error')}
+        story['verification_result']={'status':'passed' if status=='done' else 'pending','successful_commands':passed_commands,'required_marker_seen':'STORY_RESULT: DONE' in final}
+        history=story.setdefault('history',[])
+        now=time.strftime('%Y-%m-%dT%H:%M:%S%z')
+        if exact_change: history.append({'status':'implemented_review_pending','at':now,'evidence':changed})
+        history.append({'status':status,'at':now,'evidence':passed_commands if status=='done' else None})
+        temporary=path.with_suffix('.json.tmp')
+        temporary.write_text(json.dumps(document,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+        temporary.replace(path)
+        return True
+    except (OSError,ValueError,KeyError,StopIteration,TypeError):
+        return False
 
 def action_content(result):
     return response_content(result)
@@ -249,6 +370,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.trusted(): return self.respond(403,{'error':'Origen no permitido'})
         path=urlparse(self.path).path
+        x={}
         if path=='/':
             b=(BASE/'static'/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' http://127.0.0.1:8188; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(b); return
         if path in ('/vendor/xterm.js','/vendor/xterm.css'):
@@ -289,7 +411,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200,{'agent_cache':AGENT_CACHE,'inference':PERFORMANCE.status(),'free_ram_bytes':free_ram(),'configured_slots':PARALLEL_SLOTS,'hardware':hardware_report(free_ram(),PARALLEL_SLOTS)})
         if path=='/api/models/catalog':
             return self.respond(200,current_model_catalog())
+        if path=='/api/orchestrator':
+            project = parse_qs(urlparse(self.path).query).get('project',[None])[0]
+            try: workspace = WORKSPACES.resolve(project or '.')
+            except Exception: workspace = WORKSPACES.resolve('.')
+            active=[]
+            with CODEX_AGENTS.lock:
+                active.extend([r.view() for r in CODEX_AGENTS.runs.values() if r.view().get('finalizing')])
+            with AGENTS.lock:
+                active.extend([r.view() for r in AGENTS.runs.values() if r.state in ('running','approval','cancelling')])
+            ORCHESTRATOR_CONNECTIONS.append({'at':time.strftime('%Y-%m-%dT%H:%M:%S%z'),'project':project or '.','workspace':str(workspace),'client':self.headers.get('User-Agent','unknown')[:160]})
+            del ORCHESTRATOR_CONNECTIONS[:-50]
+            return self.respond(200, {'name':'UG.IA Studio Orchestrator','version':'1','base_url':'http://127.0.0.1:8765','workspace':str(workspace),'provider':current_model_catalog(),'capabilities':['chat','agent','workspace_files','mcp_stdio','status','live_run_events'],'endpoints':{'status':'GET /api/status','orchestrator':'GET /api/orchestrator?project=zoccer','workspaces':'GET /api/workspaces','agent_start':'POST /api/studio-chat/start','agent_status':'POST /api/codex-agent/status','agent_cancel':'POST /api/codex-agent/cancel','models':'GET /api/models/catalog'},'mcp':{'config':'.mcp.json','server':'D:/ugia_studio/integrations/opensky/opensky_mcp_server.py','transport':'stdio'},'authorization':{'inside_workspace':'allowed by selected workspace contract','outside_workspace':'human confirmation required','administrator_or_defender':'human confirmation required'},'active_runs':active,'discovery':'Use this JSON before orchestrating. Poll agent_status for output, events, errors, approvals, file changes and mcpToolCall events. Do not infer success without reading those events.'})
+        if path=='/api/orchestrator/connections':
+            return self.respond(200,{'connected':bool(ORCHESTRATOR_CONNECTIONS),'connections':ORCHESTRATOR_CONNECTIONS[-20:]})
         if path=='/api/status':
+            CODEX_AGENTS.editor.heartbeat()
             identity=current_model_catalog()
             available=identity['available']
             vision=False
@@ -684,9 +821,47 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200,build.detect(WORKSPACES.resolve(x.get('project'))))
             if path=='/api/agent/create-project':
                 return self.respond(201,create_project(ROOT,x.get('name')))
+            if path=='/api/agent/rename-project':
+                old=x.get('project'); new=x.get('name')
+                target=select_project(ROOT,old).resolve()
+                with CODEX_AGENTS.lock:
+                    if any(run.finalizing and run.workspace==target for run in CODEX_AGENTS.runs.values()):
+                        raise ValueError('No se puede renombrar un proyecto mientras su agente está trabajando.')
+                with AGENTS.lock:
+                    if any(run.project==target and run.state not in FINAL for run in AGENTS.runs.values()):
+                        raise ValueError('No se puede renombrar un proyecto mientras su agente está trabajando.')
+                result=rename_project(ROOT,old,new)
+                with db() as c:
+                    c.execute('UPDATE chats SET workspace=? WHERE workspace=?',(new,old))
+                return self.respond(200,dict(result,ok=True))
+            if path=='/api/agent/delete-project':
+                if x.get('consent') is not True: raise ValueError('Confirma el borrado permanente del proyecto y sus conversaciones.')
+                name=x.get('project')
+                target=select_project(ROOT,name).resolve()
+                with CODEX_AGENTS.lock:
+                    if any(run.finalizing and run.workspace==target for run in CODEX_AGENTS.runs.values()):
+                        raise ValueError('No se puede borrar un proyecto mientras su agente está trabajando.')
+                with AGENTS.lock:
+                    if any(run.project==target and run.state not in FINAL for run in AGENTS.runs.values()):
+                        raise ValueError('No se puede borrar un proyecto mientras su agente está trabajando.')
+                with db() as c:
+                    chat_ids=[row['id'] for row in c.execute('SELECT id FROM chats WHERE workspace=?',(name,))]
+                result=delete_project(ROOT,name,True)
+                with db() as c:
+                    for cid in chat_ids: chat_store.delete_chat(c,name,cid)
+                for cid in chat_ids:
+                    MEMORY.delete(cid,local_api,LLM_PORT)
+                return self.respond(200,dict(result,deleted_conversations=len(chat_ids)))
+            if path=='/api/editor/close':
+                result=CODEX_AGENTS.close_editor()
+                if not result.get('ok'): raise RuntimeError('No se pudo cerrar el VS Code gestionado.')
+                return self.respond(200,result)
             if path=='/api/studio-chat/start':
                 project, cid = x.get('project'), x.get('chat')
                 workspace, scope = WORKSPACES.resolve(project), chat_scope(project)
+                # Agent requests always begin with the configured local Poly/Qwen engine.
+                # The planner and Codex-compatible agent share this same local model provider.
+                image_runtime.switch_mode('chat')
                 if not current_model_catalog().get('available'):
                     raise ValueError('El modelo local no está disponible.')
                 objective = x.get('objective')
@@ -695,7 +870,11 @@ class Handler(BaseHTTPRequestHandler):
                 plan_first=x.get('plan_first',False)
                 if type(plan_first) is not bool:
                     raise ValueError('La opción de análisis previo no es válida.')
-                plan=planner_engine.analyze(objective,local_api,LLM_PORT,MODEL,MEMORY.lock) if plan_first else None
+                plan_context=planner_workspace_context(workspace) if plan_first else ''
+                plan=planner_engine.analyze(objective,local_api,LLM_PORT,MODEL,MEMORY.lock,plan_context) if plan_first else None
+                if plan and not plan['blocking_question'] and plan.get('mode')=='zoccer':
+                    create_backlog_conversations(plan,scope,cid)
+                    plan['backlog_path']=str(persist_user_story_backlog(workspace,plan))
                 plan_message=planner_engine.format_plan(plan) if plan else ''
                 if plan and plan['blocking_question']:
                     with db() as c:
@@ -703,6 +882,10 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute('INSERT INTO messages(chat,role,content) VALUES(?,?,?)',(cid,'user',objective.strip()))
                         c.execute('INSERT INTO messages(chat,role,content,activity) VALUES(?,?,?,?)',(cid,'assistant',plan_message,json.dumps({'stage':'planning','metrics':plan['metrics']},ensure_ascii=False)))
                     return self.respond(200,{'state':'clarification','output':plan_message,'planning':plan,'planning_message':plan_message})
+                if plan:
+                    # Discard only Qwen4's temporary KV context; weights stay resident because
+                    # the local agent uses the same Qwen4/PolyStrata endpoint.
+                    MEMORY.erase(local_api,LLM_PORT)
                 with db() as c:
                     chat_store.require_chat(c,scope,cid)
                     prior = c.execute('SELECT thread FROM codex_threads WHERE chat=?',(cid,)).fetchone()
@@ -724,9 +907,11 @@ class Handler(BaseHTTPRequestHandler):
                 def save_turn(run):
                     if not run['thread_id']:
                         return
-                    events = [e for e in run['events'] if e['kind']=='item/completed'
-                              and e['value']['type'] in ('commandExecution','fileChange','mcpToolCall')][-20:]
+                    events = [e for e in run['events'] if e['kind'] in ('error','failed','turn_completed') or
+                              (e['kind']=='item/completed' and isinstance(e.get('value'),dict) and
+                               e['value'].get('type') in ('commandExecution','fileChange','mcpToolCall'))][-30:]
                     activity = {k:run[k] for k in ('elapsed_seconds','tokens_generated','tokens_per_second','state','error')}
+                    activity['result'] = run.get('result')
                     end = engine_sample()
                     if all(isinstance(sample.get(key),(int,float))
                            for sample in (baseline,end) for key in ('output_tokens','decode_ms')):
@@ -735,11 +920,18 @@ class Handler(BaseHTTPRequestHandler):
                         if count == run['tokens_generated'] and decode > 0:
                             activity['engine_tokens_per_second'] = round(count * 1000 / decode,2)
                     activity['events'] = events
-                    answer = run['output'] or run['error'] or ('Tarea detenida.' if run['state']=='cancelled' else 'El agente terminó sin un mensaje final.')
+                    answer = run['output'] or run['error'] or ('Tarea detenida.' if run['state']=='cancelled' else
+                              str((run.get('result') or {}).get('error') or 'El agente terminó sin un mensaje final.'))
                     with db() as c:
                         chat_store.require_chat(c,scope,cid)
                         c.execute('INSERT INTO messages(chat,role,content,activity) VALUES(?,?,?,?)',
                                   (cid,'assistant',answer,json.dumps(activity,ensure_ascii=False)))
+                        # A failed/compaction-broken Codex thread must never be
+                        # resumed on the next send; start with a clean context.
+                        if run['state']=='failed':
+                            c.execute('DELETE FROM codex_threads WHERE chat=? AND thread=?',(cid,run['thread_id']))
+                    if plan and plan.get('mode')=='zoccer' and plan.get('backlog_path'):
+                        update_backlog_story(plan['backlog_path'],plan['stories'][0]['id'],run,plan['stories'][0]['file'])
                 agent_objective=planner_engine.compose_objective(objective,plan) if plan else objective.strip()
                 run = CODEX_AGENTS.start(workspace,agent_objective,prior['thread'] if prior else None,bind_thread,save_turn)
                 response=dict(run,planning=plan,planning_message=plan_message) if plan else run
@@ -819,8 +1011,18 @@ class Handler(BaseHTTPRequestHandler):
                     system+="\nActúa como analista QA. Usa las instrucciones seleccionadas como contexto de proyecto, no como permiso para ejecutar herramientas. No inventes ejecuciones ni evidencias. Los MCP solo se ejecutan mediante confirmación humana.\n"+instructions
                 port=VISION_PORT if images else LLM_PORT
                 if images and (not VISION_PORT or not VISION_MODEL): raise ValueError('Falta el modelo visual local. No se enviará nada a Internet.')
-                models=local_api('/v1/models',port=port).get('data',[])
-                model=require_model(models,VISION_MODEL if images else MODEL)
+                if images:
+                    models=local_api('/v1/models',port=port).get('data',[])
+                    model=require_model(models,VISION_MODEL)
+                else:
+                    # Chat may be served by Magnitude even when llama.cpp is
+                    # stopped; provider_router will fall back to llama.cpp.
+                    magnitude=provider_router.status()
+                    if magnitude.get('available'):
+                        model=provider_router.MAGNITUDE_MODEL
+                    else:
+                        models=local_api('/v1/models',port=port).get('data',[])
+                        model=require_model(models,MODEL)
                 current=[{'type':'text','text':context}]+images if images else context
                 result=MEMORY.complete(local_api,{'model':model,'messages':[{'role':'system','content':system}]+history+[{'role':'user','content':current}],'stream':False,'max_tokens':2048},port,chat=cid,disk_allowed=(mode=='Chat' and not attachment and not x.get('attachments') and not images and port==LLM_PORT))
                 answer=result['choices'][0]['message']['content']
@@ -830,6 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200,{'answer':answer})
             return self.respond(404,{'error':'No encontrado'})
         except (ValueError,KeyError,TypeError) as e: return self.respond(400,{'error':str(e)})
+        except RuntimeError as e: return self.respond(502,{'error':str(e)[:1200]})
         except (urllib.error.URLError,TimeoutError): return self.respond(503,{'error':'Servidor LLM local no disponible o fallo de inferencia. Comprueba llama.cpp.'})
         except Exception as e: return self.respond(500,{'error':f'Error local: {type(e).__name__}'})
 

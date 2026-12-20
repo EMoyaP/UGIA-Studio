@@ -8,12 +8,25 @@ import studioLogo from "../src-tauri/icons/icon.png";
 import "./App.css";
 
 type Json = Record<string, any>;
-type Tool = "home" | "chat" | "agent" | "image" | "photo" | "video";
+type Tool = "home" | "chat" | "agent" | "image" | "photo" | "video" | "orchestrator";
 type ChatAction = { kind: "rename"; id: string; title: string } | { kind: "delete"; id: string; title: string };
+type ProjectAction = { kind: "create" | "rename" | "delete"; id: string; name: string };
 type PendingTransition = { kind: "close" } | { kind: "tool"; tool: Tool };
 type PhotoScope = "auto" | "local" | "global";
+type AgentPhase = "idle" | "analyzing" | "handoff" | "starting" | "working" | "approval" | "clarification" | "completed" | "failed" | "cancelled";
 const api = (path: string, method = "GET", body?: Json) => invoke<Json>("studio_api", { path, method, body: body ?? null });
 const metric = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value.toFixed(1) : "—";
+const AGENT_PHASE_COPY: Record<Exclude<AgentPhase, "idle">, { title: string; detail: string }> = {
+  analyzing: { title: "Analizando con Qwen4", detail: "Qwen4 está preparando el plan de la tarea." },
+  handoff: { title: "Pasando al agente", detail: "El análisis terminó; se está iniciando el agente local." },
+  starting: { title: "Iniciando el agente", detail: "Preparando el workspace y las herramientas locales." },
+  working: { title: "Agente trabajando", detail: "La tarea está en curso. Aquí aparecerán sus respuestas y acciones." },
+  approval: { title: "Revisión necesaria", detail: "El agente espera la decisión visible en esta conversación." },
+  clarification: { title: "Falta una aclaración", detail: "Qwen4 necesita que respondas a la pregunta del análisis." },
+  completed: { title: "Tarea completada", detail: "El turno del agente ha terminado." },
+  failed: { title: "La tarea se ha detenido", detail: "Revisa el detalle del error y vuelve a intentarlo cuando el motor esté disponible." },
+  cancelled: { title: "Tarea detenida", detail: "El agente canceló el turno solicitado." },
+};
 
 function App() {
   const [tool, setTool] = useState<Tool>("home");
@@ -22,12 +35,16 @@ function App() {
   const [project, setProject] = useState(".");
   const [chats, setChats] = useState<Json[]>([]);
   const [chatAction, setChatAction] = useState<ChatAction | null>(null);
+  const [projectAction, setProjectAction] = useState<ProjectAction | null>(null);
   const [chatId, setChatId] = useState("");
   const [messages, setMessages] = useState<Json[]>([]);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [orchestratorManifest, setOrchestratorManifest] = useState<Json | null>(null);
+  const [orchestratorConnections, setOrchestratorConnections] = useState<Json | null>(null);
   const [agent, setAgent] = useState<Json | null>(null);
+  const [agentPhase, setAgentPhase] = useState<AgentPhase>("idle");
   const [planWithQwen, setPlanWithQwen] = useState(true);
   const [imagePrompt, setImagePrompt] = useState("");
   const [photoPrompt, setPhotoPrompt] = useState("");
@@ -82,6 +99,13 @@ function App() {
     return () => window.clearInterval(timer);
   }, []);
   useEffect(() => {
+    if (tool !== "orchestrator") return;
+    const poll = () => { void api("/api/orchestrator/connections").then(setOrchestratorConnections).catch(() => undefined); };
+    poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => window.clearInterval(timer);
+  }, [tool]);
+  useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     void getCurrentWindow().onCloseRequested((event) => {
@@ -94,6 +118,7 @@ function App() {
 
   async function completeTransition(request: PendingTransition, force: boolean) {
     const target = request.kind === "close" ? "home" : request.tool === "home" || request.tool === "video" ? "home" : request.tool === "image" || request.tool === "photo" ? "image" : "chat";
+    if (request.kind === "close") await api("/api/editor/close", "POST", {});
     if (force) await api("/api/runtime/force-close", "POST", {});
     await api("/api/runtime/mode", "POST", { mode: target });
     if (request.kind === "close") {
@@ -312,6 +337,11 @@ function App() {
     }
     setNotice("");
     setTool(next);
+    if (next === "orchestrator") {
+      try { setOrchestratorManifest(await api("/api/orchestrator")); const connections = await api("/api/orchestrator/connections"); await copyOrchestratorInstructions(); setNotice(connections.connected ? "Codex/IA conectada: manifiesto registrado." : "Manifiesto cargado e instrucciones para Codex copiadas."); }
+      catch (e) { setNotice(String(e)); }
+      return;
+    }
     if (next === "image") {
       setImagePrompt(""); setNegative(""); setGenerated(""); setImageFilename("");
       setImageProgress(null);
@@ -352,6 +382,11 @@ function App() {
     setChats(Array.isArray(rows) ? rows : []);
     if (Array.isArray(rows) && rows.length) await selectChat(rows[0].id);
     else { setChatId(""); setMessages([]); }
+  }
+  async function copyOrchestratorInstructions() {
+    const text = `Conecta UG.IA Studio mediante el orquestador local.\n\nURL de descubrimiento: http://127.0.0.1:8765/api/orchestrator\n\nElige el proyecto con el parámetro ?project=<id> (por ejemplo ?project=zoccer). Consulta primero el manifiesto y después usa sus endpoints. Para ejecutar tareas: POST /api/studio-chat/start. Para consultar el progreso: POST /api/codex-agent/status. Respeta las autorizaciones: dentro del workspace seleccionado está permitido; fuera del workspace o para acciones de administrador/Defender pide confirmación humana. Revisa siempre output, events, errors, approvals, file changes y mcpToolCall; no supongas que una tarea terminó sin verificar esos datos. MCP OpenSky: D:/ugia_studio/integrations/opensky/opensky_mcp_server.py (stdio).`;
+    try { await navigator.clipboard.writeText(text); setNotice("Instrucciones para Codex copiadas al portapapeles."); }
+    catch (e) { setNotice(`No se pudo copiar: ${String(e)}`); }
   }
   async function selectChat(id: string) {
     setChatId(id);
@@ -407,14 +442,48 @@ function App() {
     } catch (e) { setNotice(String(e)); }
     finally { setBusy(false); }
   }
+  function requestProjectAction(kind: ProjectAction["kind"]) {
+    const selected = workspaces.find((row) => row.id === project);
+    const managed = Boolean(selected && selected.id !== "." && !String(selected.id).startsWith("ws-"));
+    if (kind !== "create" && !managed) return;
+    setProjectAction({ kind, id: kind === "create" ? "" : project, name: kind === "create" ? "" : String(selected?.label || selected?.name || project) });
+  }
+  async function applyProjectAction() {
+    const action = projectAction;
+    if (!action || busy) return;
+    if (action.kind !== "delete" && !action.name.trim()) { setNotice("Escribe un nombre para el proyecto."); return; }
+    setBusy(true); setNotice("");
+    try {
+      let selectedProject = project;
+      if (action.kind === "create") {
+        const result = await api("/api/agent/create-project", "POST", { name: action.name.trim() });
+        selectedProject = result.project; setProject(selectedProject); setNotice("Proyecto creado.");
+      } else if (action.kind === "rename") {
+        const result = await api("/api/agent/rename-project", "POST", { project: action.id, name: action.name.trim() });
+        selectedProject = result.project; setProject(selectedProject); setNotice("Proyecto renombrado. Sus conversaciones se han conservado.");
+      } else {
+        await api("/api/agent/delete-project", "POST", { project: action.id, consent: true });
+        selectedProject = "."; setProject(selectedProject); setChatId(""); setMessages([]); setChats([]);
+        setNotice("Proyecto y conversaciones eliminados.");
+      }
+      setProjectAction(null); await refresh();
+      const rows = await api(`/api/chats?project=${encodeURIComponent(selectedProject)}`);
+      setChats(Array.isArray(rows) ? rows : []);
+      if (Array.isArray(rows) && rows.length) await selectChat(rows[0].id);
+    } catch (e) { setNotice(String(e)); }
+    finally { setBusy(false); }
+  }
   async function continueAgentRun(run: Json, conversationId: string) {
     let current = run;
     setAgent(current);
+    setAgentPhase(current.state === "starting" ? "starting" : current.state === "running" || current.state === "cancelling" ? "working" : current.state === "approval" ? "approval" : "idle");
     while (["starting", "running", "cancelling"].includes(current.state)) {
       await new Promise((resolve) => setTimeout(resolve, 750));
       current = await api("/api/codex-agent/status", "POST", { id: current.id });
       setAgent(current);
+      setAgentPhase(current.state === "starting" ? "starting" : current.state === "running" || current.state === "cancelling" ? "working" : current.state === "approval" ? "approval" : current.state === "finished" ? "completed" : current.state === "failed" ? "failed" : current.state === "cancelled" ? "cancelled" : "idle");
     }
+    setAgentPhase(current.state === "approval" ? "approval" : current.state === "finished" ? "completed" : current.state === "failed" ? "failed" : current.state === "cancelled" ? "cancelled" : "idle");
     if (["finished", "failed", "cancelled"].includes(current.state)) {
       while (current.finalizing) {
         await new Promise((resolve) => setTimeout(resolve, 350));
@@ -427,6 +496,7 @@ function App() {
       setChats(Array.isArray(rows) ? rows : []);
       setNotice(current.state === "finished" ? "Turno del agente completado." : current.state === "cancelled" ? "Turno detenido." : "El agente terminó con un error. Revisa el detalle de actividad.");
     } else if (current.state === "approval") {
+      setAgentPhase("approval");
       setNotice("El agente necesita que revises una acción antes de continuar.");
     }
     return current;
@@ -434,6 +504,7 @@ function App() {
   async function startAgent() {
     const text = prompt.trim(); if (!text || busy) return;
     setBusy(true); setNotice("");
+    setAgentPhase(planWithQwen ? "analyzing" : "starting");
     try {
       let id = chatId;
       if (!id) {
@@ -441,10 +512,10 @@ function App() {
         id = created.id; setChatId(id); setChats((rows) => [created, ...rows]);
       }
       setMessages((rows) => [...rows, { role: "user", content: text }]);
-      setPrompt(""); setAgent(null); setNotice("Conectando el agente local con Qwen4…");
-      const run = await api("/api/studio-chat/start", "POST", { project, chat: id, objective: text, plan_first: planWithQwen }); if (run.state === "clarification") { const history = await api(`/api/chats/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}`); setMessages(Array.isArray(history) ? history : []); setAgent(null); setNotice("Qwen4 ha detectado que falta un dato imprescindible. Responde en el chat para continuar."); await loadChats(); return; } if (run.planning_message) setMessages((rows) => [...rows, { role: "assistant", content: run.planning_message }]);
+      setPrompt(""); setAgent(null); setAgentPhase(planWithQwen ? "analyzing" : "starting"); setNotice(planWithQwen ? "Qwen4 está analizando tu petición antes de entregársela al agente local…" : "Conectando el agente local con Qwen4…");
+      const run = await api("/api/studio-chat/start", "POST", { project, chat: id, objective: text, plan_first: planWithQwen }); if (run.state === "clarification") { const history = await api(`/api/chats/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}`); setMessages(Array.isArray(history) ? history : []); setAgent(null); setAgentPhase("clarification"); setNotice("Qwen4 ha detectado que falta un dato imprescindible. Responde en el chat para continuar."); await loadChats(); return; } if (run.planning_message) { setMessages((rows) => [...rows, { role: "assistant", content: run.planning_message }]); setAgentPhase("handoff"); setNotice("Análisis de Qwen4 terminado. Pasando la tarea al agente local…"); await new Promise((resolve) => setTimeout(resolve, 900)); }
       await continueAgentRun(run, id);
-    } catch (e) { setNotice(String(e)); }
+    } catch (e) { setAgentPhase("failed"); setNotice(String(e)); }
     finally { setBusy(false); }
   }
   async function decide(allow: boolean) {
@@ -626,6 +697,7 @@ function App() {
   const cards = [
     { id: "chat" as const, icon: MessageSquare, title: "Chat con Qwen4", desc: "Conversación local y tu historial de chats.", tag: status?.llm ? "Modelo listo" : "Motor detenido" },
     { id: "agent" as const, icon: Bot, title: "Agente con Qwen4", desc: "Trabaja en un workspace y crea archivos con revisión.", tag: "Agent Engine local" },
+    { id: "orchestrator" as const, icon: Settings2, title: "Orquestador", desc: "Descubre la API, CLI, MCP y estado en vivo para Codex u otra IA.", tag: "API local · descubrimiento" },
     { id: "image" as const, icon: WandSparkles, title: "Generar imágenes", desc: "MOSS local con LoRA, orientación y resolución.", tag: status?.image_generation ? "Disponible" : "No configurado" },
     { id: "photo" as const, icon: Pencil, title: "Editor de fotos con IA", desc: "Carga una foto y pide cambios con Qwen Image 2.1 local.", tag: status?.photo_edit ? "Modelo instalado" : "No configurado" },
     { id: "video" as const, icon: Video, title: "Generar vídeo", desc: "Anima una imagen o crea el fotograma inicial desde texto.", tag: status?.video_generation?.available ? "Disponible" : status?.video_generation?.installed ? "Instalado · conexión pendiente" : "Motor pendiente" },
@@ -650,14 +722,16 @@ function App() {
       <div className="sidebar-bottom"><span className={`status-dot ${status?.llm ? "online" : ""}`}/><div><b>{status?.llm ? "Modelo local activo" : "Studio local"}</b><small>{status?.model || "Comprobando motores…"}</small></div><button className="icon-btn" title="Actualizar estado" onClick={() => void refresh()}><RefreshCw size={15}/></button></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div className="crumb">{tool === "home" ? "Inicio" : <><button onClick={() => void openTool("home")}><ChevronLeft size={16}/> Herramientas</button><span>/</span>{tool === "chat" ? "Chat Qwen4" : tool === "agent" ? "Agente Qwen4" : tool === "image" ? "Generar imágenes" : tool === "photo" ? "Editor de fotos" : "Generar vídeo"}</>}</div><div className="top-actions"><span className="local-badge"><span/> Inferencia local</span><button className="icon-btn" title="Estado" onClick={() => void refresh()}><Settings2 size={17}/></button></div></header>
-      {notice && <div className="notice" role="status">{notice}</div>}
+      <header className="topbar"><div className="crumb">{tool === "home" ? "Inicio" : <><button onClick={() => void openTool("home")}><ChevronLeft size={16}/> Herramientas</button><span>/</span>{tool === "chat" ? "Chat Qwen4" : tool === "agent" ? "Agente Qwen4" : tool === "orchestrator" ? "Orquestador" : tool === "image" ? "Generar imágenes" : tool === "photo" ? "Editor de fotos" : "Generar vídeo"}</>}</div><div className="top-actions"><button className="icon-btn" title="Estado" onClick={() => void refresh()}><Settings2 size={17}/></button></div></header>
+      {notice && tool !== "orchestrator" && <div className="notice" role="status">{notice}</div>}
       {pendingTransition && <div className="dialog-backdrop"><section className="chat-action-dialog transition-dialog" role="alertdialog" aria-modal="true" aria-labelledby="transition-title"><div className="eyebrow">TAREA LOCAL EN CURSO</div><h2 id="transition-title">{pendingTransition.kind === "close" ? "Cerrar UG.IA Studio" : "Cambiar de herramienta"}</h2><p>{pendingTransition.kind === "close" ? "Hay una generación en marcha. ¿Quieres esperar a que termine o forzar el cierre?" : `Hay una generación en marcha. ¿Quieres esperar antes de cambiar a ${pendingTransition.tool === "home" ? "Inicio" : pendingTransition.tool === "agent" ? "Agente" : pendingTransition.tool === "photo" ? "Editor de fotos" : pendingTransition.tool === "video" ? "Generador de vídeo" : pendingTransition.tool === "image" ? "Generador de imágenes" : "Chat"}, o forzar el cambio?`}</p><p className="transition-warning">Forzar interrumpirá la generación activa y puede perder el resultado que aún no se haya guardado.</p>{transitionBusy && <div className="agent-live-status"><span className="status-dot online"/>Esperando a que el motor termine…</div>}<div className="dialog-actions"><button className="secondary-btn" onClick={cancelTransition}>{transitionBusy ? "Cancelar espera" : "Seguir aquí"}</button><button className="primary-btn" onClick={() => void waitForTransition()} disabled={transitionBusy}>Esperar a que termine</button><button className="primary-btn delete-btn" onClick={() => void forceTransition()} disabled={transitionBusy}>{pendingTransition.kind === "close" ? "Forzar cierre" : "Forzar cambio"}</button></div></section></div>}
       {tool === "home" && <section className="home-view"><div className="welcome"><div className="eyebrow">TU ESPACIO DE IA PRIVADO</div><h1>¿Qué quieres hacer?</h1><p>Elige una herramienta. Tus modelos y conversaciones permanecen en este equipo.</p></div><div className="tool-grid">{cards.map(({id, icon: Icon, title, desc, tag}, index) => <button className="tool-card" key={id} onClick={() => void openTool(id)} disabled={busy}><div className={`card-icon color-${index}`}><Icon size={21}/></div><div className="card-tag"><span/> {tag}</div><h2>{title}</h2><p>{desc}</p><div className="card-open">Abrir herramienta <span>↗</span></div></button>)}
 </div><div className="privacy-note"><span className="privacy-icon">◈</span><div><b>Privado por diseño</b><p>Las solicitudes se procesan con los motores locales configurados. Al volver al inicio, Studio solicita detenerlos y liberar memoria.</p></div><button className="icon-btn" onClick={() => void refresh()}><RefreshCw size={15}/></button></div></section>}
+      {tool === "orchestrator" && <section className="work-view"><div className="work-heading"><div><div className="eyebrow">DESCUBRIMIENTO LOCAL</div><h1>Orquestador</h1><p>Conexión y actividad de Codex en tiempo real.</p></div><div className="workspace-actions"><button className="secondary-btn" onClick={() => void copyOrchestratorInstructions()}>Copiar instrucciones</button><button className="primary-btn" onClick={async()=>{try{setOrchestratorManifest(await api("/api/orchestrator"));setOrchestratorConnections(await api("/api/orchestrator/connections"));setNotice("Manifiesto actualizado.")}catch(e){setNotice(String(e))}}}><RefreshCw size={16}/> Actualizar</button></div></div><div className="chat-pane orchestrator-console" style={{padding:16}}><p>Consola de eventos</p><code>GET http://127.0.0.1:8765/api/orchestrator?project=&lt;id&gt;</code><div className="event-line">{orchestratorConnections?.connected ? "● Codex/IA conectado" : "○ Esperando conexión externa"}</div>{(orchestratorConnections?.connections || []).slice(-12).reverse().map((event: Json, index: number) => <div className="event-line" key={`${event.at}-${index}`}>{event.at} · proyecto={event.project} · manifiesto consultado</div>)}<div className="event-line">Proveedor: {orchestratorManifest?.provider?.provider || "—"} · Modelo: {orchestratorManifest?.provider?.model || "—"}</div><div className="event-line">MCP: {orchestratorManifest?.mcp?.server || "—"}</div></div></section>}
       {tool === "chat" && <section className="work-view"><div className="work-heading"><div><div className="eyebrow">CONVERSACIÓN LOCAL</div><h1>Chat con Qwen4</h1></div><button className="primary-btn" onClick={() => void newChat()} disabled={busy}><Plus size={16}/> Nuevo chat</button></div><div className="chat-layout"><nav className="chat-list">{chats.map((c) => <div key={c.id} className={`chat-row ${chatId === c.id ? "active" : ""}`}><button className="chat-select" onClick={() => void selectChat(c.id)} title={c.title || "Nuevo chat"}>{c.title || "Nuevo chat"}</button><div className="chat-row-actions"><button className="chat-action-btn" title="Renombrar conversación" aria-label={`Renombrar ${c.title || "conversación"}`} onClick={() => requestRename(c)}><Pencil size={13}/></button><button className="chat-action-btn danger" title="Eliminar conversación" aria-label={`Eliminar ${c.title || "conversación"}`} onClick={() => requestDelete(c)}><Trash2 size={13}/></button></div></div>)}{!chats.length && <small>Tus chats guardados aparecerán aquí.</small>}</nav><div className="chat-pane"><div className="message-list">{messages.map((m, i) => <div key={i} className={`message ${m.role === "user" ? "from-user" : "from-ai"}`}><b>{m.role === "user" ? "Tú" : "Qwen4"}</b><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(m.content ?? "")}</ReactMarkdown></div></div>)}{!messages.length && <div className="empty-chat"><div className="card-icon color-0"><MessageSquare size={22}/></div><h2>¿En qué trabajamos?</h2><p>La conversación se guarda en tus workspaces locales.</p></div>}</div><div className="composer"><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => {if(e.key === "Enter" && !e.shiftKey){e.preventDefault();void sendMessage();}}} placeholder="Escribe un mensaje…"/><button className="send-btn" onClick={() => void sendMessage()} disabled={busy || !prompt.trim()}><Send size={17}/></button></div></div></div></section>}
-{chatAction && tool === "chat" && <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setChatAction(null); }}><section className="chat-action-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-action-title"><button className="dialog-close" aria-label="Cerrar" onClick={() => setChatAction(null)}><X size={17}/></button><div className="eyebrow">CONVERSACIONES</div><h2 id="chat-action-title">{chatAction.kind === "rename" ? "Renombrar conversación" : "Eliminar conversación"}</h2>{chatAction.kind === "rename" ? <label className="dialog-field">Nombre<input autoFocus maxLength={100} value={chatAction.title} onChange={(event) => setChatAction({ ...chatAction, title: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void applyChatAction(); }}/></label> : <p>Se eliminará “{chatAction.title}” y su historial guardado. Esta acción no se puede deshacer desde Studio.</p>}<div className="dialog-actions"><button className="secondary-btn" onClick={() => setChatAction(null)}>Cancelar</button><button className={`primary-btn ${chatAction.kind === "delete" ? "delete-btn" : ""}`} onClick={() => void applyChatAction()} disabled={busy}>{chatAction.kind === "rename" ? "Guardar nombre" : "Eliminar conversación"}</button></div></section></div>}
-      {tool === "agent" && <section className="work-view"><div className="work-heading"><div><div className="eyebrow">AGENT ENGINE LOCAL</div><h1>Agente con Qwen4</h1></div><div className="workspace-actions"><label className="workspace-select"><FolderOpen size={16}/><select value={project} onChange={(e) => setProject(e.target.value)}>{workspaces.map((w) => <option key={w.id} value={w.id}>{w.label || w.name || w.id}</option>)}{!workspaces.length && <option value=".">Workspace actual</option>}</select><ChevronDown size={15}/></label><button className="icon-btn" title="Abrir carpeta del workspace" onClick={() => void openWorkspace()}><ExternalLink size={16}/></button></div></div><div className="chat-layout agent-chat-layout"><nav className="chat-list"><div className="conversation-list-heading"><span>Conversaciones</span><button className="chat-action-btn" title="Nueva conversación" onClick={() => void newChat()}><Plus size={14}/></button></div>{chats.map((c) => <div key={c.id} className={`chat-row ${chatId === c.id ? "active" : ""}`}><button className="chat-select" onClick={() => void selectChat(c.id)} disabled={busy} title={c.title || "Nuevo chat"}>{c.title || "Nuevo chat"}</button><div className="chat-row-actions"><button className="chat-action-btn" title="Renombrar conversación" aria-label={`Renombrar ${c.title || "conversación"}`} onClick={() => requestRename(c)}><Pencil size={13}/></button><button className="chat-action-btn danger" title="Eliminar conversación" aria-label={`Eliminar ${c.title || "conversación"}`} onClick={() => requestDelete(c)}><Trash2 size={13}/></button></div></div>)}{!chats.length && <small>Tus conversaciones con el agente aparecerán aquí.</small>}</nav><div className="chat-pane"><div className="message-list agent-transcript">{messages.map((m, i) => <div key={i} className={`message ${m.role === "user" ? "from-user" : "from-ai"}`}><b>{m.role === "user" ? "Tú" : "Agente · Qwen4"}</b><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(m.content ?? "")}</ReactMarkdown></div></div>)}{agent && agent.output && <div className="message from-ai live-agent-message"><b>Agente · en curso</b><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(agent.output)}</ReactMarkdown></div></div>}{agent && ["starting", "running", "cancelling"].includes(agent.state) && !agent.output && <div className="agent-live-status"><span className="status-dot online"/>El agente está trabajando en el workspace seleccionado…</div>}{!messages.length && !agent && <div className="empty-chat"><div className="card-icon color-1"><Bot size={22}/></div><h2>¿Qué quieres construir?</h2><p>Habla con el agente. Puedes continuar la conversación y revisar aquí las acciones que proponga.</p></div>}{agent?.approval && <div className="approval-box agent-approval"><b>Revisión necesaria</b><p>{agent.approval.reason || agent.approval.command || `El agente solicita permiso para ${agent.approval.kind === "file_change" ? "modificar archivos" : "ejecutar un comando"}.`}</p>{agent.approval.command && <pre>{agent.approval.command}{agent.approval.cwd ? `\nCarpeta: ${agent.approval.cwd}` : ""}</pre>}{agent.approval.grant_root && <small>Workspace: {agent.approval.grant_root}</small>}<div><button onClick={() => void decide(true)} disabled={busy}>Aprobar esta acción</button><button onClick={() => void decide(false)} disabled={busy}>Rechazar</button></div></div>}{agent?.error && <div className="notice agent-error">{agent.error}</div>}{agent && agent.events?.length > 0 && <details className="agent-activity"><summary>Actividad del agente · {agent.events.length} eventos</summary><div>{agent.events.slice(-20).map((event: Json, index: number) => <article key={`${event.time}-${index}`}><small>{event.time}s · {event.kind}</small><pre>{typeof event.value === "string" ? event.value : JSON.stringify(event.value, null, 2)}</pre></article>)}</div></details>}</div><div className="composer"><label className="planner-toggle"><input type="checkbox" checked={planWithQwen} onChange={(event) => setPlanWithQwen(event.target.checked)} disabled={busy}/><span><b>Analizar primero con Qwen4</b><small>El plan local se entrega al agente; puedes desactivarlo para comparar.</small></span></label><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => {if(e.key === "Enter" && !e.shiftKey){e.preventDefault();void startAgent();}}} placeholder="Escribe al agente…"/><button className="send-btn" onClick={() => void startAgent()} disabled={busy || !prompt.trim()} title="Enviar al agente"><Send size={17}/></button>{agent && ["starting", "running", "cancelling"].includes(agent.state) && <button className="chat-action-btn danger" title="Detener agente" onClick={() => void cancelAgent()} disabled={busy}><X size={17}/></button>}</div></div></div></section>}
+{chatAction && (tool === "chat" || tool === "agent") && <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setChatAction(null); }}><section className="chat-action-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-action-title"><button className="dialog-close" aria-label="Cerrar" onClick={() => setChatAction(null)}><X size={17}/></button><div className="eyebrow">CONVERSACIONES</div><h2 id="chat-action-title">{chatAction.kind === "rename" ? "Renombrar conversación" : "Eliminar conversación"}</h2>{chatAction.kind === "rename" ? <label className="dialog-field">Nombre<input autoFocus maxLength={100} value={chatAction.title} onChange={(event) => setChatAction({ ...chatAction, title: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void applyChatAction(); }}/></label> : <p>Se eliminará “{chatAction.title}” y su historial guardado. Esta acción no se puede deshacer desde Studio.</p>}<div className="dialog-actions"><button className="secondary-btn" onClick={() => setChatAction(null)}>Cancelar</button><button className={`primary-btn ${chatAction.kind === "delete" ? "delete-btn" : ""}`} onClick={() => void applyChatAction()} disabled={busy}>{chatAction.kind === "rename" ? "Guardar nombre" : "Eliminar conversación"}</button></div></section></div>}
+      {projectAction && tool === "agent" && <div className="dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProjectAction(null); }}><section className="chat-action-dialog" role="dialog" aria-modal="true" aria-labelledby="project-action-title"><button className="dialog-close" aria-label="Cerrar" onClick={() => setProjectAction(null)}><X size={17}/></button><div className="eyebrow">PROYECTOS LOCALES</div><h2 id="project-action-title">{projectAction.kind === "create" ? "Nuevo proyecto" : projectAction.kind === "rename" ? "Renombrar proyecto" : "Eliminar proyecto"}</h2>{projectAction.kind === "delete" ? <p>Se borrarán permanentemente la carpeta <b>{projectAction.name}</b>, sus archivos y las conversaciones asociadas. Esta acción no se puede deshacer.</p> : <label className="dialog-field">Nombre<input autoFocus maxLength={60} value={projectAction.name} onChange={(event) => setProjectAction({ ...projectAction, name: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter") void applyProjectAction(); }}/></label>}<div className="dialog-actions"><button className="secondary-btn" onClick={() => setProjectAction(null)}>Cancelar</button><button className={`primary-btn ${projectAction.kind === "delete" ? "delete-btn" : ""}`} onClick={() => void applyProjectAction()} disabled={busy}>{projectAction.kind === "create" ? "Crear proyecto" : projectAction.kind === "rename" ? "Guardar nombre" : "Eliminar permanentemente"}</button></div></section></div>}
+      {tool === "agent" && <section className="work-view"><div className="work-heading"><div><div className="eyebrow">AGENT ENGINE LOCAL</div><h1>Agente con Qwen4</h1></div><div className="workspace-actions"><label className="workspace-select"><FolderOpen size={16}/><select value={project} onChange={(e) => {const next=e.target.value;setProject(next);setChatId("");setMessages([]);void api(`/api/chats?project=${encodeURIComponent(next)}`).then(async (rows) => {const list=Array.isArray(rows)?rows:[];setChats(list);if(list.length){setChatId(list[0].id);const history=await api(`/api/chats/${encodeURIComponent(list[0].id)}?project=${encodeURIComponent(next)}`);setMessages(Array.isArray(history)?history:[]);}}).catch((error)=>setNotice(String(error)));}}>{workspaces.map((w) => <option key={w.id} value={w.id}>{w.label || w.name || w.id}</option>)}{!workspaces.length && <option value=".">Workspace actual</option>}</select><ChevronDown size={15}/></label><button className="icon-btn" title="Abrir carpeta del workspace" onClick={() => void openWorkspace()}><ExternalLink size={16}/></button><button className="icon-btn" title="Crear proyecto" onClick={() => requestProjectAction("create")} disabled={busy}><Plus size={16}/></button><button className="icon-btn" title="Renombrar proyecto" onClick={() => requestProjectAction("rename")} disabled={busy || project === "." || project.startsWith("ws-")}><Pencil size={15}/></button><button className="icon-btn danger" title="Eliminar proyecto" onClick={() => requestProjectAction("delete")} disabled={busy || project === "." || project.startsWith("ws-")}><Trash2 size={15}/></button></div></div><div className="chat-layout agent-chat-layout"><nav className="chat-list"><div className="conversation-list-heading"><span>Conversaciones</span><button className="chat-action-btn" title="Nueva conversación" onClick={() => void newChat()}><Plus size={14}/></button></div>{chats.map((c) => <div key={c.id} className={`chat-row ${chatId === c.id ? "active" : ""}`}><button className="chat-select" onClick={() => void selectChat(c.id)} disabled={busy} title={c.title || "Nuevo chat"}>{c.title || "Nuevo chat"}</button><div className="chat-row-actions"><button className="chat-action-btn" title="Renombrar conversación" aria-label={`Renombrar ${c.title || "conversación"}`} onClick={() => requestRename(c)}><Pencil size={13}/></button><button className="chat-action-btn danger" title="Eliminar conversación" aria-label={`Eliminar ${c.title || "conversación"}`} onClick={() => requestDelete(c)}><Trash2 size={13}/></button></div></div>)}{!chats.length && <small>Tus conversaciones con el agente aparecerán aquí.</small>}</nav><div className="chat-pane">{agentPhase !== "idle" && <div className={`agent-phase-banner phase-${agentPhase}`} role="status" aria-live="polite"><div className="agent-phase-copy"><b>{AGENT_PHASE_COPY[agentPhase].title}</b><small>{agentPhase === "failed" ? notice || AGENT_PHASE_COPY.failed.detail : AGENT_PHASE_COPY[agentPhase].detail}</small></div>{["analyzing","handoff","starting","working"].includes(agentPhase) && <div className="agent-phase-steps"><span className={agentPhase === "analyzing" ? "current" : "done"}>1 · Analizando con Qwen4</span><span className={agentPhase === "handoff" ? "current" : ["starting","working"].includes(agentPhase) ? "done" : ""}>2 · Pasando al agente</span><span className={["starting","working"].includes(agentPhase) ? "current" : ""}>3 · Agente trabajando</span></div>}</div>}<div className="message-list agent-transcript">{messages.map((m, i) => <div key={i} className={`message ${m.role === "user" ? "from-user" : "from-ai"}`}><b>{m.role === "user" ? "Tú" : "Agente · Qwen4"}</b><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(m.content ?? "")}</ReactMarkdown></div></div>)}{agent && agent.output && <div className="message from-ai live-agent-message"><b>Agente · en curso</b><div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{String(agent.output)}</ReactMarkdown></div></div>}{agent && ["starting", "running", "cancelling"].includes(agent.state) && !agent.output && <div className="agent-live-status"><span className="status-dot online"/>El agente está trabajando en el workspace seleccionado…</div>}{!messages.length && !agent && <div className="empty-chat"><div className="card-icon color-1"><Bot size={22}/></div><h2>¿Qué quieres construir?</h2><p>Habla con el agente. Puedes continuar la conversación y revisar aquí las acciones que proponga.</p></div>}{agent?.approval && <div className="approval-box agent-approval"><b>Revisión necesaria</b><p>{agent.approval.reason || agent.approval.command || `El agente solicita permiso para ${agent.approval.kind === "file_change" ? "modificar archivos" : "ejecutar un comando"}.`}</p>{agent.approval.command && <pre>{agent.approval.command}{agent.approval.cwd ? `\nCarpeta: ${agent.approval.cwd}` : ""}</pre>}{agent.approval.grant_root && <small>Workspace: {agent.approval.grant_root}</small>}<div><button onClick={() => void decide(true)} disabled={busy}>Aprobar esta acción</button><button onClick={() => void decide(false)} disabled={busy}>Rechazar</button></div></div>}{agent?.error && <div className="notice agent-error">{agent.error}</div>}{agent && agent.events?.length > 0 && <details className="agent-activity"><summary>Actividad del agente · {agent.events.length} eventos</summary><div>{agent.events.slice(-20).map((event: Json, index: number) => <article key={`${event.time}-${index}`}><small>{event.time}s · {event.kind}</small><pre>{typeof event.value === "string" ? event.value : JSON.stringify(event.value, null, 2)}</pre></article>)}</div></details>}</div><div className="composer"><label className="planner-toggle"><input type="checkbox" checked={planWithQwen} onChange={(event) => setPlanWithQwen(event.target.checked)} disabled={busy}/><span><b>Analizar primero con Qwen4</b><small>El plan local se entrega al agente; puedes desactivarlo para comparar.</small></span></label><textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => {if(e.key === "Enter" && !e.shiftKey){e.preventDefault();void startAgent();}}} placeholder="Escribe al agente…"/><button className="send-btn" onClick={() => void startAgent()} disabled={busy || !prompt.trim()} title="Enviar al agente"><Send size={17}/></button>{agent && ["starting", "running", "cancelling"].includes(agent.state) && <button className="chat-action-btn danger" title="Detener agente" onClick={() => void cancelAgent()} disabled={busy}><X size={17}/></button>}</div></div></div></section>}
       {tool === "image" && <section className="work-view image-view">
         <div className="work-heading"><div><div className="eyebrow">MOTOR DE IMAGEN LOCAL</div><h1>Generar imágenes</h1></div><span className="local-badge"><span/> MOSS</span></div>
         <div className="image-layout">
@@ -722,7 +796,7 @@ function App() {
           <button className="primary-btn generate-btn" onClick={generateVideo} disabled={!status?.video_generation?.available || busy || !videoPrompt.trim()}><Video size={16}/>{busy ? "Generando…" : "Generar vídeo"}</button>
         </div><div className="image-preview video-preview"><div><Video size={34}/><b>Tu vídeo aparecerá aquí</b><small>Motor y pesos locales instalados; se habilitará la generación al conectar el flujo de Studio.</small></div></div></div>
       </section>}
-      {tool !== "home" && <footer className="bottom-bar"><span><span className={`status-dot ${status?.llm ? "online" : ""}`}/>{tool === "video" ? (status?.video_generation?.available ? "FramePack disponible" : status?.video_generation?.installed ? "FramePack instalado · conexión pendiente" : "Motor de vídeo pendiente") : tool === "photo" ? (status?.photo_edit ? "Qwen Image 2.1 disponible" : "Editor no configurado") : status?.llm ? "Qwen4 disponible" : "Motor Qwen4 sin iniciar"}</span><span>Procesamiento local · Sin servicios externos</span></footer>}
+
     </main>
   </div>;
 }

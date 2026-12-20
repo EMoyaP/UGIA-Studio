@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -138,6 +139,36 @@ def create_project(root,name):
     root.mkdir(parents=True,exist_ok=True)
     (root/name).mkdir(exist_ok=False)
     return {"project":name}
+
+def rename_project(root, name, new_name):
+    """Rename one direct child project without following links."""
+    if not isinstance(name, str) or name == "." or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,59}", name):
+        raise ValueError("Selecciona un proyecto local válido.")
+    if not isinstance(new_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,59}", new_name) or new_name.lower() in BLOCKED or SECRET.search(new_name):
+        raise ValueError("Usa letras, números, guiones o guiones bajos para el nombre.")
+    base = Path(root).resolve()
+    source = base / name
+    destination = base / new_name
+    if source.parent != base or not source.is_dir() or source.is_symlink() or (getattr(source.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+        raise ValueError("El proyecto seleccionado no es una carpeta local segura.")
+    target(root, new_name + "/README.md")
+    if destination.exists():
+        raise ValueError("Ya existe un proyecto con ese nombre.")
+    source.rename(destination)
+    return {"project": new_name}
+
+def delete_project(root, name, consent=False):
+    """Permanently remove a confirmed direct child project, never the workspace root."""
+    if consent is not True:
+        raise ValueError("Confirma explícitamente el borrado del proyecto.")
+    if not isinstance(name, str) or name == "." or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,59}", name):
+        raise ValueError("Selecciona un proyecto local válido.")
+    base = Path(root).resolve()
+    source = base / name
+    if source.parent != base or not source.is_dir() or source.is_symlink() or (getattr(source.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400):
+        raise ValueError("El proyecto seleccionado no es una carpeta local segura.")
+    shutil.rmtree(source)
+    return {"ok": True, "project": name}
 
 def select_project(root, name):
     if name not in project_list(root):

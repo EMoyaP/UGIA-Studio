@@ -1,5 +1,5 @@
 Add-Type -AssemblyName System.Drawing
-$iconDir = 'D:\UGIA Studio\.runtime\App\native-studio\src-tauri\icons'
+$iconDir = 'D:\ugia_studio\.runtime\App\native-studio\src-tauri\icons'
 $size = 512
 $bmp = New-Object System.Drawing.Bitmap($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
